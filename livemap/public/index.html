@@ -1,0 +1,243 @@
+<!DOCTYPE html>
+<html lang="id">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1">
+<title>LiveMap — Lokasi Realtime</title>
+<link rel="stylesheet" href="https://unpkg.com/leaflet@1.9.4/dist/leaflet.css"
+      integrity="sha256-p4NxAoJBhIIN+hmNHrzRCf9tD/miZyoHS5obTRR9BMY=" crossorigin="">
+<style>
+  :root{
+    --bg:#0f1226; --panel:#181c3a; --accent:#5b8cff; --accent2:#22d3a6;
+    --text:#eef1ff; --muted:#9aa0c8; --border:rgba(255,255,255,.12); --danger:#ff5d6c;
+  }
+  *{margin:0;padding:0;box-sizing:border-box}
+  html,body{height:100%}
+  body{font-family:'Segoe UI',system-ui,sans-serif;background:var(--bg);color:var(--text);overflow:hidden}
+  #map{position:absolute;inset:0;z-index:1;background:#0f1226}
+
+  /* ---------- Overlay pendaftaran ---------- */
+  #gate{
+    position:fixed;inset:0;z-index:1000;display:flex;align-items:center;justify-content:center;
+    background:radial-gradient(1200px 600px at 50% -10%,#20264d,#0f1226);
+    padding:24px;
+  }
+  .card{
+    width:100%;max-width:400px;background:var(--panel);border:1px solid var(--border);
+    border-radius:20px;padding:34px 30px;box-shadow:0 30px 80px rgba(0,0,0,.5);
+  }
+  .logo{font-size:2rem;text-align:center;margin-bottom:6px}
+  .card h1{font-size:1.5rem;text-align:center;margin-bottom:8px}
+  .card p{color:var(--muted);text-align:center;font-size:.92rem;line-height:1.6;margin-bottom:24px}
+  label{display:block;font-size:.82rem;color:var(--muted);margin-bottom:8px}
+  input{
+    width:100%;padding:14px 16px;border-radius:12px;border:1px solid var(--border);
+    background:rgba(255,255,255,.05);color:var(--text);font-size:1rem;outline:none;
+    transition:border-color .2s, box-shadow .2s;
+  }
+  input:focus{border-color:var(--accent);box-shadow:0 0 0 3px rgba(91,140,255,.2)}
+  .btn{
+    width:100%;margin-top:18px;padding:14px;border:none;border-radius:12px;cursor:pointer;
+    font-size:1rem;font-weight:700;color:#0f1226;
+    background:linear-gradient(90deg,var(--accent),var(--accent2));
+    transition:transform .15s, opacity .2s;
+  }
+  .btn:hover{transform:translateY(-2px)}
+  .btn:disabled{opacity:.55;cursor:not-allowed;transform:none}
+  .note{margin-top:16px;font-size:.78rem;color:var(--muted);text-align:center;line-height:1.6}
+  .err{color:var(--danger);font-size:.85rem;text-align:center;margin-top:14px;min-height:1.1em}
+
+  /* ---------- HUD saat sudah di peta ---------- */
+  #hud{
+    position:fixed;top:14px;left:14px;z-index:900;display:none;
+    background:rgba(24,28,58,.9);backdrop-filter:blur(10px);
+    border:1px solid var(--border);border-radius:14px;padding:12px 16px;max-width:250px;
+  }
+  #hud .me{font-weight:700;display:flex;align-items:center;gap:8px}
+  .dot{width:9px;height:9px;border-radius:50%;background:var(--accent2);box-shadow:0 0 10px var(--accent2)}
+  #hud .sub{color:var(--muted);font-size:.8rem;margin-top:4px}
+  #hud .count{margin-top:8px;font-size:.85rem}
+  #hud .count b{color:var(--accent2)}
+
+  #status{
+    position:fixed;bottom:14px;left:50%;transform:translateX(-50%);z-index:900;display:none;
+    background:rgba(24,28,58,.92);border:1px solid var(--border);border-radius:100px;
+    padding:9px 20px;font-size:.85rem;color:var(--muted);white-space:nowrap;
+  }
+  #status.warn{color:var(--danger);border-color:var(--danger)}
+
+  .leaflet-popup-content{font-family:inherit}
+  .pin-label{font-weight:700}
+</style>
+</head>
+<body>
+
+<div id="map"></div>
+
+<div id="hud">
+  <div class="me"><span class="dot"></span><span id="hudName">—</span> <small style="color:var(--muted)">(kamu)</small></div>
+  <div class="sub" id="hudCoord">Menunggu lokasi…</div>
+  <div class="count"><b id="hudCount">0</b> orang online</div>
+</div>
+
+<div id="status">Menghubungkan…</div>
+
+<div id="gate">
+  <div class="card">
+    <div class="logo">🌍</div>
+    <h1>LiveMap</h1>
+    <p>Masukkan namamu untuk bergabung ke peta lokasi realtime. Kamu akan diminta izin berbagi lokasi oleh browser.</p>
+    <form id="regForm">
+      <label for="name">Nama kamu</label>
+      <input id="name" name="name" type="text" placeholder="cth: Pann" maxlength="24" autocomplete="off" required>
+      <button class="btn" id="joinBtn" type="submit">Gabung & Bagikan Lokasi</button>
+    </form>
+    <div class="err" id="err"></div>
+    <div class="note">🔒 Lokasimu hanya dibagikan selama tab ini terbuka, dan langsung hilang saat kamu keluar.</div>
+  </div>
+</div>
+
+<script src="https://unpkg.com/leaflet@1.9.4/dist/leaflet.js"
+        integrity="sha256-20nQCchB9co0qIjJZRGuk2/Z9VM+kNiyxNV1lvTlZBo=" crossorigin=""></script>
+<script src="/socket.io/socket.io.js"></script>
+<script>
+(function(){
+  'use strict';
+
+  var socket = io();
+  var map, myMarker, watchId = null, registered = false, myName = '';
+  var markers = {};             // id -> leaflet marker
+  var pendingCenter = true;     // pusatkan peta sekali ke lokasi pertama
+
+  var gate    = document.getElementById('gate');
+  var form    = document.getElementById('regForm');
+  var nameInp = document.getElementById('name');
+  var joinBtn = document.getElementById('joinBtn');
+  var errBox  = document.getElementById('err');
+  var hud     = document.getElementById('hud');
+  var hudName = document.getElementById('hudName');
+  var hudCoord= document.getElementById('hudCoord');
+  var hudCount= document.getElementById('hudCount');
+  var statusB = document.getElementById('status');
+
+  function setStatus(msg, warn){
+    statusB.style.display = 'block';
+    statusB.textContent = msg;
+    statusB.classList.toggle('warn', !!warn);
+  }
+
+  function initMap(){
+    map = L.map('map', { zoomControl: true }).setView([-2.5, 118], 4); // default: Indonesia
+    L.tileLayer('https://{s}.tile.openstreetmap.org/{z}/{x}/{y}.png', {
+      maxZoom: 19,
+      attribution: '&copy; OpenStreetMap'
+    }).addTo(map);
+  }
+
+  function colorFor(id){
+    var h = 0;
+    for (var i=0;i<id.length;i++){ h = (h*31 + id.charCodeAt(i)) % 360; }
+    return 'hsl(' + h + ',70%,55%)';
+  }
+
+  function makeIcon(name, color, isMe){
+    var initial = (name[0] || '?').toUpperCase();
+    var ring = isMe ? '#22d3a6' : color;
+    var html =
+      '<div style="position:relative;display:flex;flex-direction:column;align-items:center">' +
+        '<div style="width:34px;height:34px;border-radius:50%;background:'+color+';' +
+             'border:3px solid '+ring+';color:#0f1226;font-weight:800;' +
+             'display:flex;align-items:center;justify-content:center;' +
+             'box-shadow:0 3px 10px rgba(0,0,0,.5)">'+initial+'</div>' +
+        '<div style="margin-top:3px;background:rgba(15,18,38,.9);color:#fff;font-size:11px;' +
+             'padding:2px 7px;border-radius:8px;white-space:nowrap" class="pin-label">'+
+             name + (isMe ? ' (kamu)' : '') + '</div>' +
+      '</div>';
+    return L.divIcon({ html: html, className: '', iconSize: [34,34], iconAnchor: [17,17] });
+  }
+
+  // ---- Terima daftar user dari server ----
+  socket.on('users', function(list){
+    var seen = {};
+    hudCount.textContent = list.length;
+
+    list.forEach(function(u){
+      seen[u.id] = true;
+      var isMe = (u.id === socket.id);
+      var color = isMe ? '#5b8cff' : colorFor(u.id);
+      var pos = [u.lat, u.lng];
+
+      if (markers[u.id]) {
+        markers[u.id].setLatLng(pos);
+      } else {
+        markers[u.id] = L.marker(pos, { icon: makeIcon(u.name, color, isMe) })
+          .addTo(map)
+          .bindPopup('<b>'+u.name+'</b>' + (isMe ? ' (kamu)' : ''));
+      }
+      markers[u.id].setIcon(makeIcon(u.name, color, isMe));
+    });
+
+    // hapus marker user yang sudah keluar
+    Object.keys(markers).forEach(function(id){
+      if (!seen[id]) { map.removeLayer(markers[id]); delete markers[id]; }
+    });
+  });
+
+  socket.on('connect', function(){ if (registered) setStatus('Terhubung — berbagi lokasi ✓'); });
+  socket.on('disconnect', function(){ setStatus('Koneksi terputus, menyambung ulang…', true); });
+
+  // ---- Mulai pantau lokasi perangkat ----
+  function startTracking(){
+    if (!('geolocation' in navigator)) {
+      setStatus('Perangkat tidak mendukung geolokasi.', true);
+      return;
+    }
+    watchId = navigator.geolocation.watchPosition(function(pos){
+      var lat = pos.coords.latitude, lng = pos.coords.longitude;
+      socket.emit('location', { lat: lat, lng: lng });
+      hudCoord.textContent = lat.toFixed(5) + ', ' + lng.toFixed(5);
+      setStatus('Terhubung — berbagi lokasi ✓');
+      if (pendingCenter) { map.setView([lat, lng], 15); pendingCenter = false; }
+    }, function(err){
+      if (err.code === err.PERMISSION_DENIED) {
+        setStatus('Izin lokasi ditolak. Aktifkan lalu muat ulang halaman.', true);
+      } else {
+        setStatus('Gagal mendapat lokasi: ' + err.message, true);
+      }
+    }, { enableHighAccuracy: true, maximumAge: 5000, timeout: 20000 });
+  }
+
+  // ---- Submit pendaftaran nama ----
+  form.addEventListener('submit', function(e){
+    e.preventDefault();
+    errBox.textContent = '';
+    var name = nameInp.value.trim();
+    if (name.length < 2) { errBox.textContent = 'Nama minimal 2 karakter.'; return; }
+
+    joinBtn.disabled = true;
+    joinBtn.textContent = 'Menghubungkan…';
+
+    socket.emit('register', { name: name }, function(res){
+      if (!res || !res.ok) {
+        errBox.textContent = (res && res.error) || 'Gagal mendaftar. Coba lagi.';
+        joinBtn.disabled = false;
+        joinBtn.textContent = 'Gabung & Bagikan Lokasi';
+        return;
+      }
+      registered = true;
+      myName = name;
+      hudName.textContent = name;
+      gate.style.display = 'none';
+      hud.style.display = 'block';
+      setStatus('Meminta izin lokasi…');
+      map.invalidateSize();
+      startTracking();
+    });
+  });
+
+  // init
+  initMap();
+})();
+</script>
+</body>
+</html>
